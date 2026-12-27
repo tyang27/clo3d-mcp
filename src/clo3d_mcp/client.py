@@ -5,6 +5,12 @@ import json
 import os
 import socket
 import uuid
+from pathlib import Path
+
+
+def token_file() -> Path:
+    """Where the running bridge writes its token; the same state directory as clo_bridge.py."""
+    return Path(os.environ.get("CLO_MCP_STATE", "~/.clo3d-mcp")).expanduser() / "bridge_token"
 
 
 class CloBridgeError(RuntimeError):
@@ -27,7 +33,6 @@ class CloClient:
 
     def call(self, cmd: str, params: dict | None = None, timeout: float | None = None):
         request = {"id": uuid.uuid4().hex, "cmd": cmd, "params": params or {}}
-        payload = (json.dumps(request) + "\n").encode("utf-8")
         try:
             sock = socket.create_connection((self.host, self.port), timeout=5.0)
         except OSError as exc:
@@ -36,6 +41,15 @@ class CloClient:
                 "Start it inside CLO (Edit > Python Script > run clo_bridge.py) or use the clo_status tool."
             ) from exc
         with sock:
+            # Read on every call: the bridge writes a new token each time it starts.
+            try:
+                request["token"] = token_file().read_text(encoding="ascii").strip()
+            except (OSError, UnicodeError) as exc:
+                raise CloNotConnected(
+                    f"Something is listening on {self.host}:{self.port}, but the bridge token {token_file()} cannot "
+                    f"be read ({exc}). Restart the bridge in CLO, and use the same CLO_MCP_STATE on both sides."
+                ) from exc
+            payload = (json.dumps(request) + "\n").encode("utf-8")
             sock.settimeout(self.timeout if timeout is None else timeout)
             sock.sendall(payload)
             chunks = []
@@ -62,6 +76,8 @@ class CloClient:
             response = json.loads(raw.split(b"\n", 1)[0].decode("utf-8"))
         except (ValueError, UnicodeError) as exc:
             raise CloBridgeError("Invalid bridge JSON response; operation outcome unknown") from exc
+        if isinstance(response, dict) and response.get("id") is None and response.get("ok") is False:
+            raise CloBridgeError(f"The bridge refused the request: {response.get('error', 'unknown error')}")
         if not isinstance(response, dict) or response.get("id") != request["id"]:
             raise CloBridgeError("Bridge response ID mismatch; operation outcome unknown")
         if not response.get("ok"):

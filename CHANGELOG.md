@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Required a per-session token on every bridge request. Previously any local process could run commands, including Python hidden in the body of an HTTP request. Restart the bridge and reconnect the MCP client together after updating.
+- Updated `pyjwt` and `opentelemetry-api` to versions without known vulnerabilities.
+
 ## 0.1.0-alpha.1 — 2026-09-09
 
 First packaged public pre-release of the CLO-only integration. Python package version: `0.1.0a1`.

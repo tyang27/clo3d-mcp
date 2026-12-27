@@ -12,11 +12,16 @@ Design (verified on CLO 2026.1 / embedded Python 3.11):
     like clicking the same action by hand.
 
 Wire protocol: newline-delimited JSON over TCP 127.0.0.1:5077 (see clo_client.py).
-  request : {"id": str, "cmd": str, "params": {...}}
+  request : {"id": str, "token": str, "cmd": str, "params": {...}}
   response: {"id": str, "ok": true, "result": ...} | {"id": str, "ok": false, "error": str, "traceback": str}
+
+Authentication: every start writes a new random token to <state dir>/bridge_token (owner-only) and each
+request must carry it. A line that is not JSON or lacks the token closes the connection before anything
+runs, so a web page cannot smuggle a command in an HTTP request body.
 """
 import builtins
 import ctypes
+import hmac
 import io
 import json
 import os
@@ -35,6 +40,7 @@ STATE_DIR = os.path.abspath(os.path.expanduser(os.environ.get("CLO_MCP_STATE", "
 STATUS_FILE = os.path.join(STATE_DIR, "bridge_status.json")
 STOP_FILE = os.path.join(STATE_DIR, "bridge.stop")
 LOG_FILE = os.path.join(STATE_DIR, "bridge.log")
+TOKEN_FILE = os.path.join(STATE_DIR, "bridge_token")
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else None
 
 os.makedirs(STATE_DIR, exist_ok=True)
@@ -230,6 +236,52 @@ def dispatch(request):
                 "traceback": traceback.format_exc(), "ms": int((time.time() - t0) * 1000)}
 
 
+# --------------------------------------------------------------------------- authentication
+def create_token():
+    """Write a new random token, readable only by this user, and return it."""
+    token = os.urandom(32).hex()
+    os.chmod(STATE_DIR, 0o700)
+    temp = "%s.%d" % (TOKEN_FILE, os.getpid())
+    if os.path.lexists(temp):
+        os.remove(temp)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(token)
+    os.replace(temp, TOKEN_FILE)
+    return token
+
+
+def remove_token(token):
+    """Delete the token file on shutdown, unless another bridge has since replaced it."""
+    try:
+        with open(TOKEN_FILE, encoding="ascii") as f:
+            ours = f.read() == token
+        if ours:
+            os.remove(TOKEN_FILE)
+    except (OSError, ValueError):
+        pass
+
+
+def authorized(request, token):
+    given = request.get("token") if isinstance(request, dict) else None
+    return isinstance(given, str) and hmac.compare_digest(
+        given.encode("utf-8", "surrogatepass"), token.encode("ascii"))
+
+
+def handle_line(line, token):
+    """Answer one request line. Returns (response, keep_connection, stop_bridge)."""
+    try:
+        request = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return {"id": None, "ok": False, "error": "bad JSON; connection closed"}, False, False
+    if not authorized(request, token):
+        return {"id": None, "ok": False, "error": "missing or wrong bridge token; connection closed"}, False, False
+    try:
+        return dispatch(request), True, False
+    except _Stop:
+        return {"id": request.get("id"), "ok": True, "result": {"stopping": True}}, True, True
+
+
 # --------------------------------------------------------------------------- status file
 def write_status(state):
     try:
@@ -257,6 +309,13 @@ def serve():
     except OSError as exc:
         log("cannot bind %s:%d (%s) -- another bridge running?" % (HOST, PORT, exc))
         srv.close()
+        return
+    try:
+        token = create_token()
+    except OSError as exc:
+        log("cannot write the bridge token (%s); refusing to start without authentication" % exc)
+        srv.close()
+        write_status("token_error")
         return
     srv.listen(16)
     srv.setblocking(False)
@@ -307,17 +366,14 @@ def serve():
                     buf[:] = rest
                     if not line.strip():
                         continue
-                    try:
-                        request = json.loads(line.decode("utf-8"))
-                    except Exception as exc:
-                        response = {"ok": False, "error": "bad JSON: %s" % exc}
-                    else:
-                        try:
-                            response = dispatch(request)
-                        except _Stop:
-                            response = {"id": request.get("id"), "ok": True, "result": {"stopping": True}}
-                            stopping = True
+                    response, keep, stop = handle_line(line, token)
+                    stopping = stopping or stop
                     _send(s, response)
+                    if not keep:
+                        # Drop whatever else this connection sent: none of it may run.
+                        clients.pop(s, None)
+                        s.close()
+                        break
             pump()
             now = time.time()
             if now - last_status > 3:
@@ -332,6 +388,7 @@ def serve():
             except OSError:
                 pass
         srv.close()
+        remove_token(token)
         builtins._CLO3D_MCP_ACTIVE = False
         write_status("stopped")
         if os.path.exists(STOP_FILE):
